@@ -16,6 +16,22 @@ _logger = logging.getLogger('obico.passthru')
 
 MAX_GCODE_DOWNLOAD_SECONDS = 10 * 60
 
+# The only Klipper endpoints (printer/...) Moonraker still answers to a GET request. Since its commit
+# a8608440 (2026-12-27) it takes every other one, such as printer/gcode/script, only as a POST request.
+# Older versions, checked back to v0.7.1, take POST for them too.
+KLIPPER_READ_ONLY_ENDPOINTS = (
+    'printer/info',
+    'printer/objects/list',
+    'printer/objects/query',
+    'printer/gcode/help',
+    'printer/query_endstops/status',
+)
+
+
+def klipper_endpoint_needs_post(func):
+    endpoint = func.split('?')[0].replace('.', '/').strip('/')
+    return endpoint.startswith('printer/') and endpoint not in KLIPPER_READ_ONLY_ENDPOINTS
+
 
 class PassthruExecutor:
 
@@ -145,8 +161,6 @@ class Printer:
         if not self.moonrakerconn:
             return None, 'Printer is not connected!'
 
-        gcode_move = self.model.printer_state.status['gcode_move']
-        is_relative = not gcode_move['absolute_coordinates']
         has_z = 'z' in {axis.lower() for axis in axes_dict.keys()}
         feedrate = (
             self.model.config.server.feedrate_z
@@ -154,9 +168,7 @@ class Printer:
             else self.model.config.server.feedrate_xy
         )
 
-        self.moonrakerconn.request_jog(
-            axes_dict=axes_dict, is_relative=is_relative, feedrate=feedrate
-        )
+        self.moonrakerconn.request_jog(axes_dict=axes_dict, feedrate=feedrate)
         return None, None
 
     def home(self, axes) -> None:
@@ -197,6 +209,11 @@ class MoonrakerApi:
             if not self.moonrakerconn:
                 return None, 'Printer is not connected!'
 
+            # The website and the mobile app send G-code without a verb, which used to mean GET.
+            get_sent_as_post = verb.lower() == 'get' and klipper_endpoint_needs_post(self.func)
+            if get_sent_as_post:
+                verb = 'post'
+
             api_func = getattr(self.moonrakerconn, f'api_{verb.lower()}', None)
 
             ret_value = None
@@ -204,6 +221,8 @@ class MoonrakerApi:
             try:
                 try:
                     ret_value = api_func(self.func, timeout=30, **kwargs)
+                    if get_sent_as_post:
+                        ret_value = ret_value.get('result')  # What api_get returns for the same call
                 except requests.exceptions.RequestException as exc:
                     if self.func == "machine/device_power/devices" and verb == "get" and hasattr(exc, 'response') and exc.response is not None and exc.response.status_code == 404:
                         return {'devices': []}, None  # User has no power devices configured
